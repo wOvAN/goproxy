@@ -34,6 +34,7 @@ func TestRouterFetchDisabled(t *testing.T) {
 		Proxy:        "http://127.0.0.1:1", // unreachable: any upstream hit fails
 		DownloadRoot: root,
 		CacheExpire:  time.Minute,
+		DialTimeout:  300 * time.Millisecond, // fail fast, do not wait on the OS dial timeout
 	})
 
 	get := func(path string, cacheOnly bool) *http.Response {
@@ -72,6 +73,24 @@ func TestRouterFetchDisabled(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
+	// A negative marker past its TTL plus a dead proxy: the ErrorHandler
+	// fallback answers 404, the same answer the cache gives on a live probe.
+	// (Expired on purpose: a fresh marker never reaches the upstream.)
+	marker := filepath.Join(root, "github.com", "x", "dead", "@v", "list")
+	if err := os.MkdirAll(filepath.Dir(marker), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if resp = get("github.com/x/dead/@v/list", false); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("negative marker with dead proxy: status = %d, want 404", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+
 	// Normal mode, nothing in cache, dead proxy: 502 from the error handler.
 	resp = get("github.com/x/miss/@v/list", false)
 	if resp.StatusCode != http.StatusBadGateway {
@@ -96,6 +115,18 @@ func TestContentTypeFor(t *testing.T) {
 		if got := contentTypeFor(tc.path); got != tc.want {
 			t.Errorf("contentTypeFor(%q) = %q, want %q", tc.path, got, tc.want)
 		}
+	}
+}
+
+// TestServerSetsContentType: the Server (proxy mode) puts that mapping on its
+// own responses, not just contentTypeFor in isolation.
+func TestServerSetsContentType(t *testing.T) {
+	rec := httptest.NewRecorder()
+	NewServer(&stubOps{listBody: "v1.0.0\n"}, nil).ServeHTTP(
+		rec, httptest.NewRequest(http.MethodGet, "/github.com/x/y/@v/list", nil))
+	const want = "text/plain; charset=UTF-8"
+	if got := rec.Header().Get("Content-Type"); got != want {
+		t.Errorf("status = %d, Content-Type = %q, want %q", rec.Code, got, want)
 	}
 }
 

@@ -334,7 +334,7 @@ func NewRouter(srv *Server, opts *RouterOptions) *Router {
 			// An unreachable upstream must not lose a cached copy.
 			proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, perr error) {
 				logger.Warn("proxy error", "url", r.URL, perr)
-				if rt.serveStale(w, r) {
+				if rt.serveFromCache(w, r, true) {
 					return
 				}
 				w.Header().Set("Cache-Control", "no-store")
@@ -703,35 +703,6 @@ func (rt *Router) serveChainFailure(mw *metricsResponseWriter, r *http.Request, 
 	_, _ = mw.Write(body)
 }
 
-// serveStale serves r from the download cache, ignoring all cache expiry,
-// reporting whether a response was written.
-func (rt *Router) serveStale(w http.ResponseWriter, r *http.Request) bool {
-	if !isModuleFile(r.URL.Path) {
-		return false
-	}
-	f, err := os.Open(cacheFileFor(rt.downloadRoot, r.URL.Path))
-	if err != nil {
-		return false
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || info.IsDir() {
-		return false
-	}
-	if info.Size() == 0 && strings.HasSuffix(r.URL.Path, "/@latest") {
-		// An empty @latest file is a negative cache marker, not stale content.
-		return false
-	}
-	if ctype := contentTypeFor(r.URL.Path); ctype != "" {
-		w.Header().Set("Content-Type", ctype)
-	}
-	if cc := cacheControlFor(r.URL.Path); cc != "" {
-		w.Header().Set("Cache-Control", cc)
-	}
-	serveFile(w, r, "", f, info.ModTime())
-	return true
-}
-
 // serveTempFile streams a temporary file (a cache-restricted upstream copy)
 // to the client with the module file's content type, then removes it.
 func (rt *Router) serveTempFile(mw *metricsResponseWriter, r *http.Request, file string) {
@@ -783,8 +754,8 @@ func contentTypeFor(p string) string {
 // serveFromCache serves the cached copy of the module file requested by r,
 // reporting whether a response was written. When bypassTTL is true, list and
 // @latest files are served even past their cache expiry (cache-only mode:
-// nothing to refetch from).
-func (rt *Router) serveFromCache(mw *metricsResponseWriter, r *http.Request, bypassTTL bool) (served bool) {
+// nothing to refetch from, and stale-on-error when the upstream is dead).
+func (rt *Router) serveFromCache(w http.ResponseWriter, r *http.Request, bypassTTL bool) (served bool) {
 	file := cacheFileFor(rt.downloadRoot, r.URL.Path)
 	f, err := os.Open(file)
 	if err != nil {
@@ -792,7 +763,7 @@ func (rt *Router) serveFromCache(mw *metricsResponseWriter, r *http.Request, byp
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
-	if err != nil {
+	if err != nil || info.IsDir() {
 		return false
 	}
 	what := ""
@@ -811,19 +782,19 @@ func (rt *Router) serveFromCache(mw *metricsResponseWriter, r *http.Request, byp
 		// Negative cache marker (the path was resolved as not-exist within
 		// the cache TTL): answer 404 from cache, without upstream or go
 		// command.
-		http.Error(mw, "not found", http.StatusNotFound)
+		http.Error(w, "not found", http.StatusNotFound)
 		return true
 	}
 	ctype := contentTypeFor(r.URL.Path)
 	if ctype == "" {
-		http.Error(mw, "request not recognized", http.StatusNotFound)
+		http.Error(w, "request not recognized", http.StatusNotFound)
 		return true
 	}
-	mw.Header().Set("Content-Type", ctype)
+	w.Header().Set("Content-Type", ctype)
 	if cc := cacheControlFor(r.URL.Path); cc != "" {
-		mw.Header().Set("Cache-Control", cc)
+		w.Header().Set("Cache-Control", cc)
 	}
-	serveFile(mw, r, "", f, info.ModTime())
+	serveFile(w, r, "", f, info.ModTime())
 	return true
 }
 

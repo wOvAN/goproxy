@@ -182,20 +182,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	what := r.URL.Path[i+len("/@"):]
-	const (
-		contentTypeJSON   = "application/json"
-		contentTypeText   = "text/plain; charset=UTF-8"
-		contentTypeBinary = "application/octet-stream"
-	)
-	var ctype string
 	var f File
 	var openErr error
 	switch what {
 	case "latest":
-		ctype = contentTypeJSON
 		f, openErr = s.ops.Latest(ctx, modPath)
 	case "v/list":
-		ctype = contentTypeText
 		f, openErr = s.ops.List(ctx, modPath)
 	default:
 		what = strings.TrimPrefix(what, "v/")
@@ -221,13 +213,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch ext {
 		case ".info":
-			ctype = "application/json"
 			f, openErr = s.ops.Info(ctx, m)
 		case ".mod":
-			ctype = "text/plain; charset=UTF-8"
 			f, openErr = s.ops.GoMod(ctx, m)
 		case ".zip":
-			ctype = "application/octet-stream"
 			f, openErr = s.ops.Zip(ctx, m)
 		default:
 			http.Error(w, "request not recognized", http.StatusNotFound)
@@ -262,7 +251,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unexpected directory", http.StatusNotFound)
 		return
 	}
-	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Content-Type", contentTypeFor(r.URL.Path))
 	if cc := cacheControlFor(r.URL.Path); cc != "" {
 		w.Header().Set("Cache-Control", cc)
 	}

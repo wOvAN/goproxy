@@ -6,13 +6,15 @@ import (
 	"os"
 )
 
+// level is the minimum level of the default logger. A LevelVar, so changing
+// it applies to the logger built below instead of replacing that logger.
+var level slog.LevelVar // LevelInfo until SetLevel
+
 // Default is the application logger, writing structured logs to stdout.
-var Default = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+var Default = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &level}))
 
 // SetLevel changes the minimum level of the default logger.
-func SetLevel(l slog.Level) {
-	Default = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: l}))
-}
+func SetLevel(l slog.Level) { level.Set(l) }
 
 // Debug logs a message at DEBUG level.
 func Debug(msg string, args ...any) { Default.Debug(msg, args...) }

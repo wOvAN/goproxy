@@ -80,6 +80,10 @@ func ReadFile(filename string) ([]byte, error) {
 }
 
 // tempFile creates a new temporary file with given permission bits.
+//
+// The mode must be applied by the open itself so the process umask is applied
+// to it (see TestWriteFileModeAppliesUmask); os.CreateTemp creates at 0600 and
+// Chmod sets a mode that bypasses the umask, so neither can replace this.
 func tempFile(dir, prefix string, perm os.FileMode) (f *os.File, err error) {
 	for range 10000 {
 		name := filepath.Join(dir, prefix+strconv.Itoa(rand.Intn(1000000000))+patternSuffix)
