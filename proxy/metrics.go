@@ -73,9 +73,7 @@ func (mw *metricsResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 
 // Flush implements http.Flusher to keep reverse proxy streaming.
 func (mw *metricsResponseWriter) Flush() {
-	if f, ok := mw.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = http.NewResponseController(mw.ResponseWriter).Flush()
 }
 
 // Unwrap exposes the underlying ResponseWriter to net/http.

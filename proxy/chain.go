@@ -55,21 +55,21 @@ func parseProxyChain(s string) (steps []upstreamStep, tail string, err error) {
 		}
 		u, err := url.Parse(tok)
 		if err != nil {
-			return nil, "", fmt.Errorf("proxy chain: invalid proxy URL %q", tok)
+			return nil, "", fmt.Errorf("proxy chain: invalid proxy URL")
 		}
 		switch u.Scheme {
 		case "http", "https":
 			if u.Host == "" {
-				return nil, "", fmt.Errorf("proxy chain: invalid proxy URL %q", tok)
+				return nil, "", fmt.Errorf("proxy chain: invalid proxy URL")
 			}
 		case "file":
 			// A local directory mirror in the download-cache layout; its
 			// root is the step's path, so a URL host is not used.
 			if u.Path == "" {
-				return nil, "", fmt.Errorf("proxy chain: file proxy URL needs a path: %q", tok)
+				return nil, "", fmt.Errorf("proxy chain: file proxy URL needs a path")
 			}
 		default:
-			return nil, "", fmt.Errorf("proxy chain: unsupported proxy scheme %q", tok)
+			return nil, "", fmt.Errorf("proxy chain: unsupported proxy scheme %q", u.Scheme)
 		}
 		steps = append(steps, upstreamStep{u: u, fallBackOnError: sep == "|"})
 	}

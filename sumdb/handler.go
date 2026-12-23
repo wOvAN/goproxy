@@ -85,6 +85,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Add("Vary", proxy.HeaderDisableModuleFetch)
 
 	whichDB, rawPath, err := parsePath(r.URL.Path)
 	if _, supported := supportedSumDB[whichDB]; err != nil || !supported {
@@ -131,9 +132,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		firstData   []byte
 	)
 	for _, host := range supportedSumDB[whichDB] {
-		status, data, restricted, err := h.fetch(r.Context(), host, p)
+		status, data, restricted, header, err := h.fetch(r.Context(), host, p)
 		if err != nil {
-			logger.Error("sumdb: proxy request failed", "host", host, "path", p, err)
+			logger.Error("sumdb: proxy request failed", "db", whichDB, "path", p)
 			continue
 		}
 		// An empty 200 body is a broken mirror, not a valid record:
@@ -144,7 +145,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if cacheable && !restricted && h.downloadRoot != "" {
 				h.writeCache(whichDB, p, data)
 			}
-			respondSumdb(w, http.StatusOK, p, data)
+			var responseHeader http.Header
+			if restricted {
+				responseHeader = header
+			}
+			respondSumdb(w, http.StatusOK, p, data, responseHeader)
 			return
 		}
 		if !firstSeen {
@@ -157,7 +162,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "empty sumdb response", http.StatusBadGateway)
 			return
 		}
-		respondSumdb(w, firstStatus, p, firstData)
+		respondSumdb(w, firstStatus, p, firstData, nil)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -218,33 +223,45 @@ func validatePath(p string) error {
 
 // fetch fetches p from one sumdb host. The body is read here, under the
 // per-host context, so it is complete before the context is cancelled.
-func (h *Handler) fetch(ctx context.Context, host, p string) (status int, data []byte, restricted bool, err error) {
+func (h *Handler) fetch(ctx context.Context, host, p string) (status int, data []byte, restricted bool, header http.Header, err error) {
 	urlPath, err := url.Parse(host)
 	if err != nil {
-		return 0, nil, false, err
+		return 0, nil, false, nil, err
 	}
 	urlPath.Path = strings.TrimSuffix(urlPath.Path, "/") + "/" + p
 	ctx, cancel := context.WithTimeout(ctx, sumdbHostTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlPath.String(), nil)
 	if err != nil {
-		return 0, nil, false, err
+		return 0, nil, false, nil, err
 	}
-	logger.Debug("sumdb: proxy request", "url", urlPath.String())
+	logger.Debug("sumdb: proxy request", "host", urlPath.Host, "path", p)
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return 0, nil, false, err
+		return 0, nil, false, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	const maxResponseSize = 1 << 20
+	data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
 	if rerr != nil {
-		return 0, nil, false, rerr
+		return 0, nil, false, nil, rerr
 	}
-	return resp.StatusCode, data, proxy.CacheRestricted(resp.Header), nil
+	if len(data) > maxResponseSize {
+		// Treat an oversized response like an empty 200: try another mirror,
+		// and never cache or serve a truncated record. Preserve non-200 statuses.
+		return resp.StatusCode, nil, false, nil, nil
+	}
+	return resp.StatusCode, data, proxy.CacheRestricted(resp.Header), resp.Header.Clone(), nil
 }
 
-// cachePath returns the download-cache file for a sumdb path.
+// cachePath returns the download-cache file for a sumdb path. An empty
+// result means the coordinates are not safe filesystem paths on this platform;
+// in particular, Windows drive/volume syntax and host:port DB names disable
+// caching instead of risking a write outside downloadRoot.
 func (h *Handler) cachePath(db, p string) string {
+	if !filepath.IsLocal(filepath.FromSlash(db)) || !filepath.IsLocal(filepath.FromSlash(p)) {
+		return ""
+	}
 	return filepath.Join(h.downloadRoot, "sumdb", db, filepath.FromSlash(p))
 }
 
@@ -254,7 +271,11 @@ func (h *Handler) serveCache(w http.ResponseWriter, r *http.Request, db, p strin
 	if h.downloadRoot == "" {
 		return false
 	}
-	f, err := os.Open(h.cachePath(db, p))
+	file := h.cachePath(db, p)
+	if file == "" {
+		return false
+	}
+	f, err := os.Open(file)
 	if err != nil {
 		return false
 	}
@@ -274,24 +295,38 @@ func (h *Handler) serveCache(w http.ResponseWriter, r *http.Request, db, p strin
 // writeCache stores an immutable sumdb response in the download cache.
 func (h *Handler) writeCache(db, p string, data []byte) {
 	file := h.cachePath(db, p)
+	if file == "" {
+		return
+	}
 	if err := os.MkdirAll(filepath.Dir(file), os.ModePerm); err != nil {
-		logger.Error("sumdb: make cache dir failed", err)
+		logger.Error("sumdb: make cache dir failed", "err", err)
 		return
 	}
 	if err := renameio.WriteToFile(file, bytes.NewReader(data), 0666); err != nil {
-		logger.Error("sumdb: write cache file failed", err)
+		logger.Error("sumdb: write cache file failed", "err", err)
 	}
 }
 
 // respondSumdb writes an upstream sumdb body with its Cache-Control. The
 // sumdb rules live here (single source): the paths are db-relative and db
 // names can span segments, so proxy.cacheControlFor cannot parse them.
-func respondSumdb(w http.ResponseWriter, status int, p string, data []byte) {
-	switch {
-	case strings.HasPrefix(p, "tile/"), strings.HasPrefix(p, "lookup/"):
-		w.Header().Set("Cache-Control", "public, max-age=604800")
-	case p == "latest":
-		w.Header().Set("Cache-Control", "public, max-age=60")
+func respondSumdb(w http.ResponseWriter, status int, p string, data []byte, upstream http.Header) {
+	if upstream != nil {
+		for _, name := range []string{"Cache-Control", "Vary"} {
+			w.Header()[name] = append(w.Header()[name], upstream.Values(name)...)
+		}
+		if w.Header().Get("Cache-Control") == "" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+	} else if status == http.StatusOK {
+		switch {
+		case strings.HasPrefix(p, "tile/"), strings.HasPrefix(p, "lookup/"):
+			w.Header().Set("Cache-Control", "public, max-age=604800")
+		case p == "latest":
+			w.Header().Set("Cache-Control", "public, max-age=60")
+		}
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write(data)

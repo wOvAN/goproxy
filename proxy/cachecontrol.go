@@ -17,6 +17,9 @@ import (
 // sumdb responses are owned by the sumdb handler: its paths start with a db
 // name that can span multiple segments, so they cannot be parsed here.
 func cacheControlFor(urlPath string) string {
+	if isMutableInfo(urlPath) {
+		return "no-store"
+	}
 	_, after, ok := strings.Cut(urlPath, "/@")
 	if !ok {
 		return ""

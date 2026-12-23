@@ -140,10 +140,6 @@ func main() {
 
 	var handle http.Handler
 
-	if sumdbProxy != "" {
-		logger.Info("sumdb proxy", "proxy", sumdbProxy)
-		sumdb.SetSumdbProxy(sumdbProxy)
-	}
 	if sumdbCustom != "" {
 		for entry := range strings.SplitSeq(sumdbCustom, ",") {
 			parts := strings.Fields(entry)
@@ -154,9 +150,13 @@ func main() {
 			if len(parts) > 1 {
 				url = parts[1]
 			}
-			logger.Info("sumdb", "db", parts[0], "url", url)
+			logger.Info("sumdb", "db", parts[0])
 			sumdb.AddProxiedDB(parts[0], url)
 		}
+	}
+	if sumdbProxy != "" {
+		logger.Info("sumdb proxy configured")
+		sumdb.SetSumdbProxy(sumdbProxy)
 	}
 	if disableModuleFetch {
 		logger.Info("module fetch disabled: serving from cache only")
@@ -168,7 +168,7 @@ func main() {
 	sumdbHandler := sumdb.NewHandler(downloadRoot, disableModuleFetch)
 
 	if proxyHost != "" {
-		logger.Info("proxy host", "host", proxyHost)
+		logger.Info("proxy host configured")
 		if excludeHost != "" {
 			logger.Info("exclude host", "host", excludeHost)
 		}
@@ -223,7 +223,7 @@ func main() {
 			err = server.ListenAndServe()
 		}
 		if err != nil && err != http.ErrServerClosed {
-			logger.Fatal("server failed", err)
+			logger.Fatal("server failed", "err", err)
 		}
 	}()
 	// Metrics on a dedicated listener: a public proxy must not expose its
@@ -238,7 +238,7 @@ func main() {
 		go func() {
 			logger.Info("metrics", "listen", metricsListen)
 			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logger.Fatal("metrics server failed", err)
+				logger.Fatal("metrics server failed", "err", err)
 			}
 		}()
 	}
@@ -254,7 +254,7 @@ func main() {
 	defer cancel()
 	err := server.Shutdown(ctx)
 	if err != nil {
-		logger.Fatal("error while shutting down the server", err)
+		logger.Fatal("error while shutting down the server", "err", err)
 	}
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(ctx)
@@ -271,7 +271,7 @@ func getDownloadRoot() string {
 		return filepath.Join(cacheDir, "pkg", "mod", "cache", "download")
 	}
 	if err := goJSON(&env, goBin, "env", "-json", "GOPATH"); err != nil {
-		logger.Fatal("go env GOPATH", err)
+		logger.Fatal("go env GOPATH", "err", err)
 	}
 	list := filepath.SplitList(env.GOPATH)
 	if len(list) == 0 || list[0] == "" {
@@ -297,7 +297,7 @@ func mapNotFound(err error) error {
 	msg := err.Error()
 	for _, p := range goNotFoundPatterns {
 		if strings.Contains(msg, p) {
-			logger.Debug("go command not-found, answering 404", "pattern", p, "error", msg)
+			logger.Debug("go command not-found, answering 404", "pattern", p)
 			return fmt.Errorf("%w: %s", fs.ErrNotExist, msg)
 		}
 	}
@@ -347,12 +347,15 @@ func (r *responseLogger) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap exposes the original writer to http.ResponseController.
+func (r *responseLogger) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 // ServeHTTP implements http handler.
 func (l *requestLogger) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rl := &responseLogger{code: 200, ResponseWriter: w}
 	l.h.ServeHTTP(rl, r)
-	logger.Info("request", "duration", time.Since(start).Round(time.Millisecond), "code", rl.code, "path", r.URL.String())
+	logger.Info("request", "duration", time.Since(start).Round(time.Millisecond), "code", rl.code, "path", r.URL.Path)
 }
 
 // An ops is a proxy.ServerOps implementation.
@@ -373,7 +376,20 @@ func (*ops) NewContext(r *http.Request) (context.Context, error) {
 func (*ops) List(ctx context.Context, mpath string) (proxy.File, error) {
 	file := listPath(mpath)
 	if proxy.FetchDisabled(ctx) {
-		return openCached(file)
+		f, err := openCached(file)
+		if err != nil {
+			return nil, err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if info.Size() == 0 {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: %s: cached not-found", fs.ErrNotExist, mpath)
+		}
+		return f, nil
 	}
 	if f, err := os.Open(file); err == nil {
 		info, serr := f.Stat()
@@ -389,9 +405,14 @@ func (*ops) List(ctx context.Context, mpath string) (proxy.File, error) {
 	}
 	data, err := fetchList(mpath)
 	if err != nil {
-		// Stale-on-error: a failed refresh serves the cached list at any age.
+		// Stale-on-error: a failed refresh serves a non-empty cached list at
+		// any age. An empty file is a negative marker, never response content.
 		if f, cerr := openCached(file); cerr == nil {
-			return f, nil
+			info, statErr := f.Stat()
+			if statErr == nil && info.Size() > 0 {
+				return f, nil
+			}
+			_ = f.Close()
 		}
 		return nil, err
 	}
@@ -430,12 +451,11 @@ func fetchList(mpath string) ([]byte, error) {
 			return nil, fmt.Errorf("%w: go list -m: asked for %s but got %s", fs.ErrNotExist, mpath, list.Path)
 		}
 		data := []byte(strings.Join(list.Versions, "\n") + "\n")
-		if len(data) == 1 {
-			data = nil
-		}
+		// A newline is a valid empty list. A zero-length file is reserved for
+		// negative cache markers and must not be served as list content.
 		file := listPath(mpath)
 		if err := os.MkdirAll(filepath.Dir(file), os.ModePerm); err != nil {
-			logger.Error("make cache dir failed", err)
+			logger.Error("make cache dir failed", "err", err)
 			return nil, err
 		}
 		if err := renameio.WriteFile(file, data, 0666); err != nil {
@@ -456,11 +476,11 @@ func fetchList(mpath string) ([]byte, error) {
 func markListNotFound(mpath string) {
 	file := listPath(mpath)
 	if err := os.MkdirAll(filepath.Dir(file), os.ModePerm); err != nil {
-		logger.Error("make cache dir failed", err)
+		logger.Error("make cache dir failed", "err", err)
 		return
 	}
-	if err := renameio.WriteFile(file, nil, 0666); err != nil {
-		logger.Error("write list marker failed", err)
+	if err := proxy.CreateNotFoundMarker(file); err != nil {
+		logger.Error("write list marker failed", "err", err)
 	}
 }
 
@@ -513,8 +533,12 @@ func latestFromCache(mpath string) (proxy.File, error) {
 
 // Info fetches info file.
 func (*ops) Info(ctx context.Context, m module.Version) (proxy.File, error) {
-	if f, err := cachedFile(m, ".info"); err == nil {
-		return f, nil
+	// A non-canonical revision can move. Do not serve a raw revision-named
+	// cache entry; resolve it through the go command instead.
+	if module.CanonicalVersion(m.Version) == m.Version {
+		if f, err := cachedFile(m, ".info"); err == nil {
+			return f, nil
+		}
 	}
 	if proxy.FetchDisabled(ctx) {
 		return nil, fmt.Errorf("%w: %s", proxy.ErrFetchDisabled, m)
@@ -527,17 +551,21 @@ func (*ops) Info(ctx context.Context, m module.Version) (proxy.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
 	var info struct {
 		Version string
 	}
 	if err := json.NewDecoder(f).Decode(&info); err != nil {
+		_ = f.Close()
 		return nil, fmt.Errorf("parsing %s: %v", d.Info, err)
 	}
-	if info.Version != m.Version {
+	// Only canonical requests must match exactly. An arbitrary revision such
+	// as master resolves to a canonical pseudo-version in the returned info.
+	if module.CanonicalVersion(m.Version) == m.Version && info.Version != m.Version {
+		_ = f.Close()
 		return nil, fmt.Errorf("%w: %s: info version %q does not match requested version", fs.ErrNotExist, m, info.Version)
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 	return f, nil

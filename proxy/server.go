@@ -150,11 +150,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if isMutableInfo(r.URL.Path) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if !validRequestURL(r.URL) {
+		http.Error(w, "request not recognized", http.StatusNotFound)
+		return
+	}
 
 	ctx, err := s.ops.NewContext(r)
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 
@@ -236,14 +243,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if code >= 500 {
 			w.Header().Set("Cache-Control", "no-store")
 		}
-		http.Error(w, openErr.Error(), code)
+		http.Error(w, http.StatusText(code), code)
 		return
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 	if info.IsDir() {

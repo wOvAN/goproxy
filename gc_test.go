@@ -71,6 +71,21 @@ func TestSweepCacheEmpty(t *testing.T) {
 	}
 }
 
+func TestSweepCacheDoesNotPruneWithoutRemovals(t *testing.T) {
+	root := t.TempDir()
+	empty := filepath.Join(root, "empty", "nested")
+	if err := os.MkdirAll(empty, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	files, bytes, dirs := sweepCache(root, time.Hour)
+	if files != 0 || bytes != 0 || dirs != 0 {
+		t.Errorf("sweep without removals = (%d, %d, %d), want zero counts", files, bytes, dirs)
+	}
+	if _, err := os.Stat(empty); err != nil {
+		t.Errorf("empty directory was pruned without a removal: %v", err)
+	}
+}
+
 func writeTestFile(t *testing.T, root, rel string) string {
 	t.Helper()
 	file := filepath.Join(root, rel)

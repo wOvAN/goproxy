@@ -99,6 +99,8 @@ func CacheRestricted(h http.Header) bool {
 
 // cacheFileFor returns the download-cache file for a request URL path,
 // built from a rooted-cleaned path so ".." segments cannot escape the root.
+// Remove the leading slash before Join so an empty or drive-relative root
+// cannot turn the request path into an absolute filesystem path.
 func cacheFileFor(downloadRoot, urlPath string) string {
 	// Store version-named files under the canonical, escaped version (the
 	// layout the go command's download cache uses), so mixed-case and
@@ -119,7 +121,54 @@ func cacheFileFor(downloadRoot, urlPath string) string {
 			}
 		}
 	}
-	return filepath.Join(downloadRoot, filepath.FromSlash(path.Clean("/"+urlPath)))
+	return filepath.Join(downloadRoot, filepath.FromSlash(strings.TrimPrefix(path.Clean("/"+urlPath), "/")))
+}
+
+// validURLPath rejects paths that are not local to the cache root.
+// Backslashes are not valid in request paths. Colons are rejected in module
+// coordinates, where they can change meaning on Windows; sumdb names may
+// contain host:port, and the sumdb handler validates their sub-paths.
+func validURLPath(p string) bool {
+	if strings.Contains(p, `\`) {
+		return false
+	}
+	if strings.HasPrefix(p, "/sumdb/") {
+		for _, elem := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+			if elem == ".." {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.Contains(p, ":") {
+		return false
+	}
+	if p != "" && path.Clean(p) != p {
+		return false
+	}
+	if path.Ext(p) == ".info" {
+		if i := strings.LastIndex(p, "/@v/"); i >= 0 {
+			what := p[i+len("/@v/"):]
+			if _, err := module.UnescapeVersion(strings.TrimSuffix(what, ".info")); err != nil {
+				return false
+			}
+		}
+	}
+	rel := strings.TrimPrefix(p, "/")
+	return rel == "" || filepath.IsLocal(rel)
+}
+
+// validRequestURL also rejects encoded path separators. URL.Path is decoded,
+// while RawPath is what a reverse proxy may forward upstream; accepting both
+// would make the upstream path and the decoded cache key disagree.
+func validRequestURL(u *url.URL) bool {
+	if u.RawPath != "" {
+		raw := strings.ToLower(u.RawPath)
+		if strings.Contains(raw, "%2f") || strings.Contains(raw, "%5c") {
+			return false
+		}
+	}
+	return validURLPath(u.Path)
 }
 
 // isModuleFile reports whether p names a servable module file.
@@ -127,8 +176,68 @@ func isModuleFile(p string) bool {
 	return strings.Contains(p, "/@v/") || strings.HasSuffix(p, "/@latest")
 }
 
+// isMutableInfo reports whether p requests an arbitrary revision's .info
+// file. Such a revision can move, so its response must not be cached.
+func isMutableInfo(p string) bool {
+	i := strings.LastIndex(p, "/@v/")
+	if i < 0 {
+		return false
+	}
+	what := p[i+len("/@v/"):]
+	if path.Ext(what) != ".info" {
+		return false
+	}
+	v, err := module.UnescapeVersion(strings.TrimSuffix(what, ".info"))
+	if err != nil {
+		// An invalid escaped version can still be normalized into a different
+		// cache path by cacheFileFor. Treat it as mutable rather than letting
+		// it receive immutable cache policy or serve a stale entry.
+		return true
+	}
+	return v == "" || module.CanonicalVersion(v) != v
+}
+
+// responsePath returns the final path after client-side redirects. Some
+// responses, such as synthetic test responses, do not have a Request URL.
+func responsePath(resp *http.Response, fallback string) string {
+	if resp.Request != nil && resp.Request.URL != nil {
+		return resp.Request.URL.Path
+	}
+	return fallback
+}
+
+// redirectCacheBlocked reports whether a redirect target must not be stored
+// under the original module cache key. redirected compares the final path with
+// the upstream request path, not with the client path (which may have an
+// upstream base prefix). Storage URLs often have unrelated paths, so only
+// reject mutable info and different module/info coordinates after a redirect.
+func redirectCacheBlocked(original, final string, redirected bool) bool {
+	if isMutableInfo(original) || isMutableInfo(final) || isMutableInfo("/@v/"+path.Base(final)) {
+		return true
+	}
+	if !redirected {
+		return false
+	}
+	if isModuleFile(final) && cacheFileFor("", original) != cacheFileFor("", final) {
+		return true
+	}
+	return path.Ext(original) == ".info" && path.Ext(final) == ".info" &&
+		path.Base(original) != path.Base(final)
+}
+
 func (router *Router) customModResponse(r *http.Response) error {
 	p := r.Request.URL.Path
+	if isMutableInfo(p) {
+		// Arbitrary revisions can move. Pass every response through without
+		// caching it or serving a stale raw-revision cache entry.
+		r.Header.Set("Cache-Control", "no-store")
+		return nil
+	}
+	// A HEAD response has no body. Passing it through must not create an
+	// empty cache entry; error responses can still use stale-on-error below.
+	if r.Request.Method == http.MethodHead && (r.StatusCode == http.StatusOK || r.StatusCode == http.StatusFound) {
+		return nil
+	}
 	// Only module files may be stored in the download cache.
 	if !isModuleFile(p) {
 		return nil
@@ -158,16 +267,35 @@ func (router *Router) customModResponse(r *http.Response) error {
 		if err != nil {
 			return fmt.Errorf("failed to parse Location header %q: %v", loc, err)
 		}
-		resp, err := router.chainClient.Get(r.Request.URL.ResolveReference(u).String())
+		req, err := http.NewRequestWithContext(r.Request.Context(), http.MethodGet, r.Request.URL.ResolveReference(u).String(), nil)
+		if err != nil {
+			return err
+		}
+		resp, err := router.chainClient.Do(req)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = resp.Body.Close() }()
+		finalPath := responsePath(resp, p)
+		if redirectCacheBlocked(p, finalPath, finalPath != p) {
+			// A redirect to another path, especially a moving revision, must
+			// not put the target body under the original cache key or fall
+			// back to a stale copy of that key.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			r.Header.Set("Cache-Control", "no-store")
+			return nil
+		}
 		if resp.StatusCode != http.StatusOK {
 			// Do not cache the body of an error response as a module file;
 			// drain a bounded amount so the connection can be reused.
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 			return router.serveStaleOnError(r, file, p)
+		}
+		if CacheRestricted(resp.Header) {
+			// The client will follow the original redirect and receive the
+			// target's restrictions; do not store the target body here.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			return nil
 		}
 		if err := cacheResponseBody(resp, file); err != nil {
 			return err
@@ -208,6 +336,7 @@ func (router *Router) serveStaleOnError(r *http.Response, file, p string) error 
 	r.Body = f
 	r.StatusCode = http.StatusOK
 	r.ContentLength = info.Size()
+	r.Header.Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	r.Header.Del("Content-Encoding")
 	if cc := cacheControlFor(p); cc != "" {
 		r.Header.Set("Cache-Control", cc)
@@ -281,7 +410,7 @@ func serveFile(w http.ResponseWriter, r *http.Request, name string, f io.ReadSee
 	cr := &countReader{r: f}
 	http.ServeContent(w, r, name, modTime, cr)
 	if cr.err != nil {
-		logger.Error("serving file failed", "path", r.URL.Path, cr.err)
+		logger.Error("serving file failed", "path", r.URL.Path, "err", cr.err)
 		if conn, _, herr := http.NewResponseController(w).Hijack(); herr == nil {
 			_ = conn.Close()
 		}
@@ -305,8 +434,10 @@ func NewRouter(srv *Server, opts *RouterOptions) *Router {
 			return rt
 		}
 		steps, tail, err := parseProxyChain(opts.Proxy)
+		rt.tail = tail
 		if err != nil {
-			logger.Error("parse proxy chain failed, all direct", "proxy", opts.Proxy, err)
+			rt.tail = "off"
+			logger.Error("parse proxy chain failed, upstream fetches disabled", "err", err)
 			return rt
 		}
 		transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -332,21 +463,21 @@ func NewRouter(srv *Server, opts *RouterOptions) *Router {
 			proxy.ModifyResponse = rt.customModResponse
 			proxy.Transport = transport
 			// An unreachable upstream must not lose a cached copy.
-			proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, perr error) {
-				logger.Warn("proxy error", "url", r.URL, perr)
+			proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
+				logger.Warn("proxy error", "path", r.URL.Path)
 				if rt.serveFromCache(w, r, true) {
 					return
 				}
 				w.Header().Set("Cache-Control", "no-store")
-				http.Error(w, perr.Error(), http.StatusBadGateway)
+				http.Error(w, "all upstream proxies failed", http.StatusBadGateway)
 			}
 			rt.proxy = proxy
 			return rt
 		}
 
 		if len(steps) == 0 {
-			// Chain of only "direct"/"off": answer locally.
-			logger.Warn("proxy chain has no upstream, all direct", "proxy", opts.Proxy)
+			// Chain of only "direct"/"off": no upstream steps to fetch from.
+			logger.Warn("proxy chain has no upstream", "tail", tail)
 			return rt
 		}
 		rt.chain = steps
@@ -366,11 +497,19 @@ func NewRouter(srv *Server, opts *RouterOptions) *Router {
 }
 
 // Direct decides whether a path should directly access.
-func (rt *Router) Direct(path string) bool {
+func (rt *Router) Direct(requestPath string) bool {
 	if rt.pattern == "" {
 		return false
 	}
-	return GlobsMatchPath(rt.pattern, path)
+	target := requestPath
+	modulePath, suffix := target, ""
+	if i := strings.Index(target, "/@"); i >= 0 {
+		modulePath, suffix = target[:i], target[i:]
+	}
+	if unescaped, err := module.UnescapePath(modulePath); err == nil {
+		target = unescaped + suffix
+	}
+	return GlobsMatchPath(rt.pattern, target)
 }
 
 // count increments the request counter. WithLabelValues avoids the
@@ -384,6 +523,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if isMutableInfo(r.URL.Path) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if !validRequestURL(r.URL) {
+		http.Error(w, "request not recognized", http.StatusNotFound)
 		return
 	}
 	mw := NewMetricsResponseWriter(w)
@@ -402,7 +548,7 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mw.Header().Add("Vary", HeaderDisableModuleFetch)
 
 	if rt.fetchDisabled(r) {
-		logger.Debug("cache-only", "url", r.URL)
+		logger.Debug("cache-only", "path", r.URL.Path)
 		mw.Header().Set(HeaderDisableModuleFetch, "true")
 		if served := rt.serveFromCache(mw, r, true); served {
 			rt.count("cached", mw)
@@ -413,8 +559,8 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if (rt.proxy == nil && rt.chain == nil) || rt.Direct(strings.TrimPrefix(r.URL.Path, "/")) {
-		logger.Debug("direct", "url", r.URL)
+	if (rt.proxy == nil && rt.chain == nil && rt.tail != "off") || rt.Direct(strings.TrimPrefix(r.URL.Path, "/")) {
+		logger.Debug("direct", "path", r.URL.Path)
 		rt.srv.ServeHTTP(mw, r)
 		rt.count("direct", mw)
 		return
@@ -425,12 +571,12 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rt.proxy != nil {
-		logger.Debug("proxy", "url", r.URL)
+		logger.Debug("proxy", "path", r.URL.Path)
 		rt.proxy.ServeHTTP(mw, r)
 		rt.count("proxy", mw)
 		return
 	}
-	logger.Debug("proxy-chain", "url", r.URL)
+	logger.Debug("proxy-chain", "path", r.URL.Path)
 	rt.serveChain(mw, r)
 	rt.count("proxy", mw)
 }
@@ -444,42 +590,72 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (rt *Router) serveChain(mw *metricsResponseWriter, r *http.Request) {
 	var lastStatus int
 	var lastBody []byte
+	var lastHeader http.Header
+	var lastRedirectBlocked bool
 	for _, st := range rt.chain {
-		status, tmp, cached, body, err := rt.fetchUpstream(st, r)
+		status, tmp, cached, body, header, redirectBlocked, err := rt.fetchUpstream(st, r)
 		switch {
 		case err == nil && cached:
 			if served := rt.serveFromCache(mw, r, false); served {
 				return
 			}
-			lastStatus, lastBody = http.StatusBadGateway, nil
+			lastStatus, lastBody, lastHeader, lastRedirectBlocked = http.StatusBadGateway, nil, nil, false
 		case err == nil && status == http.StatusOK:
 			// Cache-restricted 200: stream the fetched temp copy through,
 			// without caching it, then drop the temp file.
-			rt.serveTempFile(mw, r, tmp)
+			rt.serveTempFile(mw, r, tmp, header)
 			return
 		case err == nil && (status == http.StatusNotFound || status == http.StatusGone):
-			lastStatus, lastBody = status, body
+			lastStatus, lastBody, lastHeader, lastRedirectBlocked = status, body, header, redirectBlocked
 		default:
 			if !st.fallBackOnError {
-				rt.serveChainFailure(mw, r, status, body, err)
+				rt.serveChainFailure(mw, r, status, body, header, redirectBlocked)
 				return
 			}
-			lastStatus, lastBody = status, body
+			lastStatus, lastBody, lastHeader, lastRedirectBlocked = status, body, header, redirectBlocked
 		}
 	}
 	if rt.tail == "direct" {
 		if lastStatus == http.StatusNotFound || lastStatus == http.StatusGone {
-			// An upstream authoritatively answered not-exist: a local go
-			// command failure (missing VCS credentials, network) must not
-			// upgrade it to a 500 that aborts the client's path walk-up.
-			rt.markNotFound(r.URL.Path)
-			rt.srv.ServeHTTP(&notExistShield{ResponseWriter: mw, status: lastStatus, body: lastBody}, r)
+			// Let the local fetch run before recording a negative marker. A
+			// fresh marker would make cache-aware direct ops answer 404 without
+			// invoking the go command. Preserve the upstream status if local
+			// fetching fails through notExistShield.
+			shield := &notExistShield{ResponseWriter: mw, status: lastStatus, body: lastBody}
+			rt.srv.ServeHTTP(shield, r)
+			if shield.shadow || mw.statusCode == http.StatusNotFound || mw.statusCode == http.StatusGone {
+				rt.markNotFound(r.URL.Path)
+			}
 			return
 		}
 		rt.srv.ServeHTTP(mw, r)
 		return
 	}
-	rt.serveChainFailure(mw, r, lastStatus, lastBody, nil)
+	rt.serveChainFailure(mw, r, lastStatus, lastBody, lastHeader, lastRedirectBlocked)
+}
+
+// CreateNotFoundMarker creates an empty negative-cache marker without
+// replacing an existing cache entry. O_EXCL makes creation atomic; using
+// renameio.WriteFile here would replace valid content. An existing empty
+// marker has its timestamps refreshed so an expired negative entry becomes
+// fresh again. Existing non-empty entries and symlinks are left untouched.
+func CreateNotFoundMarker(file string) error {
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
+	if errors.Is(err, os.ErrExist) {
+		info, statErr := os.Lstat(file)
+		if statErr != nil {
+			return statErr
+		}
+		if !info.Mode().IsRegular() || info.Size() != 0 {
+			return nil
+		}
+		now := time.Now()
+		return os.Chtimes(file, now, now)
+	}
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // markNotFound negatively caches a not-exist answer for a list or @latest
@@ -492,15 +668,12 @@ func (rt *Router) markNotFound(p string) {
 		return
 	}
 	file := cacheFileFor(rt.downloadRoot, p)
-	if _, err := os.Stat(file); err == nil {
-		return
-	}
 	if err := os.MkdirAll(filepath.Dir(file), os.ModePerm); err != nil {
-		logger.Error("make cache dir failed", err)
+		logger.Error("make cache dir failed", "err", err)
 		return
 	}
-	if err := renameio.WriteFile(file, nil, 0666); err != nil {
-		logger.Error("write not-found marker failed", err)
+	if err := CreateNotFoundMarker(file); err != nil {
+		logger.Error("write not-found marker failed", "err", err)
 	}
 }
 
@@ -541,7 +714,7 @@ func (w *notExistShield) ReadFrom(r io.Reader) (int64, error) {
 
 func (w *notExistShield) Flush() {
 	if !w.shadow {
-		w.ResponseWriter.(http.Flusher).Flush()
+		_ = http.NewResponseController(w.ResponseWriter).Flush()
 	}
 }
 
@@ -553,7 +726,7 @@ func (w *notExistShield) Unwrap() http.ResponseWriter { return w.ResponseWriter 
 // answers return the status and a capped copy of the body. Transport failures
 // and retryable upstream statuses (429/5xx) are retried twice with a small
 // linear backoff, honoring the upstream's Retry-After when it is short.
-func (rt *Router) fetchUpstream(st upstreamStep, r *http.Request) (status int, tmp string, cached bool, body []byte, err error) {
+func (rt *Router) fetchUpstream(st upstreamStep, r *http.Request) (status int, tmp string, cached bool, body []byte, header http.Header, redirectBlocked bool, err error) {
 	u := *st.u
 	if st.u.Scheme == "file" {
 		// The per-step transport serves file requests rooted at the step's
@@ -565,7 +738,7 @@ func (rt *Router) fetchUpstream(st upstreamStep, r *http.Request) (status int, t
 	}
 	for attempt := 0; ; attempt++ {
 		var retryAfter time.Duration
-		status, tmp, cached, body, retryAfter, err = rt.fetchUpstreamOnce(st, r, u.String())
+		status, tmp, cached, body, retryAfter, header, redirectBlocked, err = rt.fetchUpstreamOnce(st, r, u.String())
 		if (err == nil && !retryableStatus(status)) || attempt >= 2 || permanentTransportError(err) {
 			return
 		}
@@ -640,57 +813,71 @@ func retryAfterDelay(h http.Header) time.Duration {
 	return 0
 }
 
-func (rt *Router) fetchUpstreamOnce(st upstreamStep, r *http.Request, urlStr string) (status int, tmp string, cached bool, body []byte, retryAfter time.Duration, rerr error) {
+func (rt *Router) fetchUpstreamOnce(st upstreamStep, r *http.Request, urlStr string) (status int, tmp string, cached bool, body []byte, retryAfter time.Duration, header http.Header, redirectBlocked bool, rerr error) {
 	client := st.client
 	if client == nil {
 		client = rt.chainClient
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, urlStr, nil)
 	if err != nil {
-		return 0, "", false, nil, 0, err
+		return 0, "", false, nil, 0, nil, false, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, "", false, nil, 0, err
+		return 0, "", false, nil, 0, nil, false, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	requestPath := req.URL.Path
+	p := responsePath(resp, requestPath)
+	redirected := p != requestPath
+	blocked := redirectCacheBlocked(r.URL.Path, p, redirected)
+	if blocked {
+		resp.Header.Set("Cache-Control", "no-store")
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return resp.StatusCode, "", false, body, retryAfterDelay(resp.Header), nil
+		return resp.StatusCode, "", false, body, retryAfterDelay(resp.Header), resp.Header.Clone(), blocked, nil
 	}
-	if CacheRestricted(resp.Header) {
+	if CacheRestricted(resp.Header) || blocked {
 		f, err := os.CreateTemp(rt.tempDir, "goproxy.upstream.*")
 		if err != nil {
-			return 0, "", false, nil, 0, err
+			return 0, "", false, nil, 0, nil, false, err
 		}
 		defer func() { _ = f.Close() }()
 		if _, err := io.Copy(f, resp.Body); err != nil {
 			_ = os.Remove(f.Name())
-			return 0, "", false, nil, 0, err
+			return 0, "", false, nil, 0, nil, false, err
 		}
-		return http.StatusOK, f.Name(), false, nil, 0, nil
+		return http.StatusOK, f.Name(), false, nil, 0, resp.Header.Clone(), blocked, nil
 	}
 	file := cacheFileFor(rt.downloadRoot, r.URL.Path)
 	if err := os.MkdirAll(filepath.Dir(file), os.ModePerm); err != nil {
-		return 0, "", false, nil, 0, err
+		return 0, "", false, nil, 0, nil, false, err
 	}
 	if err := renameio.WriteToFile(file, resp.Body, 0o666); err != nil {
-		return 0, "", false, nil, 0, err
+		return 0, "", false, nil, 0, nil, false, err
 	}
-	return http.StatusOK, "", true, nil, 0, nil
+	return http.StatusOK, "", true, nil, 0, nil, false, nil
 }
 
 // serveChainFailure answers an exhausted chain: a cached copy wins over the
-// upstream failure (stale-on-error), else the last upstream status is passed
+// upstream failure (stale-on-error), except when a redirect target must not
+// reuse the original cache key. Otherwise the last upstream status is passed
 // through; a chain that only saw transport failures answers 502.
-func (rt *Router) serveChainFailure(mw *metricsResponseWriter, r *http.Request, status int, body []byte, err error) {
-	if served := rt.serveFromCache(mw, r, true); served {
-		return
+func (rt *Router) serveChainFailure(mw *metricsResponseWriter, r *http.Request, status int, body []byte, header http.Header, redirectBlocked bool) {
+	if !redirectBlocked {
+		if served := rt.serveFromCache(mw, r, true); served {
+			return
+		}
+	}
+	if redirectBlocked || header.Get("Cache-Control") == "no-store" {
+		// Preserve the restriction when no cached response was served.
+		mw.Header().Set("Cache-Control", "no-store")
 	}
 	if status == 0 {
-		// The transport error text can embed the step's URL, including
-		// user:password credentials - log it, never send it to the client.
-		logger.Warn("all upstream proxies failed", "path", r.URL.Path, "err", err)
+		// Transport errors can embed upstream URLs with credentials. Keep
+		// them out of both logs and client responses.
+		logger.Warn("all upstream proxies failed", "path", r.URL.Path)
 		mw.Header().Set("Cache-Control", "no-store")
 		http.Error(mw, "all upstream proxies failed", http.StatusBadGateway)
 		return
@@ -704,8 +891,12 @@ func (rt *Router) serveChainFailure(mw *metricsResponseWriter, r *http.Request, 
 }
 
 // serveTempFile streams a temporary file (a cache-restricted upstream copy)
-// to the client with the module file's content type, then removes it.
-func (rt *Router) serveTempFile(mw *metricsResponseWriter, r *http.Request, file string) {
+// to the client with the module file's content type and upstream cache
+// restrictions, then removes it.
+func (rt *Router) serveTempFile(mw *metricsResponseWriter, r *http.Request, file string, header http.Header) {
+	for _, name := range []string{"Cache-Control", "Vary"} {
+		mw.Header()[name] = append(mw.Header()[name], header.Values(name)...)
+	}
 	defer func() { _ = os.Remove(file) }()
 	f, err := os.Open(file)
 	if err != nil {
@@ -756,6 +947,9 @@ func contentTypeFor(p string) string {
 // @latest files are served even past their cache expiry (cache-only mode:
 // nothing to refetch from, and stale-on-error when the upstream is dead).
 func (rt *Router) serveFromCache(w http.ResponseWriter, r *http.Request, bypassTTL bool) (served bool) {
+	if isMutableInfo(r.URL.Path) {
+		return false
+	}
 	file := cacheFileFor(rt.downloadRoot, r.URL.Path)
 	f, err := os.Open(file)
 	if err != nil {

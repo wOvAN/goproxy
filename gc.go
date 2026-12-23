@@ -70,6 +70,11 @@ func sweepCache(root string, keep time.Duration) (files int, bytes int64, dirs i
 		}
 		return nil
 	})
+	if files == 0 {
+		// Nothing was removed. In particular, platforms without atime must
+		// not prune directories during a no-op sweep.
+		return 0, 0, 0
+	}
 	// Prune deepest first so a chain of emptied dirs removes bottom-up.
 	// Under one root, path length orders siblings by depth. os.Remove
 	// fails (no-op) on non-empty dirs, so nothing live is touched.

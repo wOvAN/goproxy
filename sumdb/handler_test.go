@@ -5,14 +5,24 @@
 package sumdb
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/goproxyio/goproxy/v2/proxy"
 )
+
+type sumdbTestOps struct{ proxy.ServerOps }
+
+func (sumdbTestOps) NewContext(r *http.Request) (context.Context, error) {
+	return r.Context(), nil
+}
 
 // useTestUpstreams points db at the given upstream base URLs for the
 // duration of the test and restores the original map afterwards.
@@ -356,6 +366,63 @@ func testEmptyUpstream(t *testing.T) {
 	_ = resp.Body.Close()
 }
 
+func TestCustomDBWithPortThroughProxyHandlers(t *testing.T) {
+	const db = "localhost:8443"
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "record")
+	}))
+	defer up.Close()
+	supportedSumDB[db] = []string{up.URL}
+	t.Cleanup(func() { delete(supportedSumDB, db) })
+
+	h := NewHandler(t.TempDir(), false)
+	srv := proxy.NewServer(sumdbTestOps{}, h)
+	rt := proxy.NewRouter(srv, &proxy.RouterOptions{
+		Proxy:        "http://127.0.0.1:1",
+		DownloadRoot: t.TempDir(),
+	})
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+	}{
+		{name: "server", handler: srv},
+		{name: "router", handler: rt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "https://goproxy.io/sumdb/"+db+"/supported", nil)
+			tc.handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200; body = %q", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandlerSkipsUnsafeDBCachePath(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "cache")
+	const db = "../../outside"
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "record")
+	}))
+	defer up.Close()
+	supportedSumDB[db] = []string{up.URL}
+	t.Cleanup(func() { delete(supportedSumDB, db) })
+
+	h := NewHandler(root, false)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "https://goproxy.io/sumdb/"+db+"/tile/1/0/000", nil)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	outside := filepath.Join(base, "outside", "tile", "1", "0", "000")
+	if _, err := os.Stat(outside); !os.IsNotExist(err) {
+		t.Errorf("unsafe db name wrote outside cache root: %v", err)
+	}
+}
+
 func TestParsePath(t *testing.T) {
 	type TestCase struct {
 		name        string
@@ -655,5 +722,124 @@ func TestInsecure(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("SetInsecure: status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestSumdbResponseCacheHeaders(t *testing.T) {
+	t.Run("restricted", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, max-age=60")
+			w.Header().Set("Vary", "*")
+			_, _ = fmt.Fprint(w, "private-record")
+		}))
+		defer up.Close()
+		root := t.TempDir()
+		useTestUpstreams(t, "sum.golang.org", up.URL)
+		h := NewHandler(root, false)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://goproxy.io/sumdb/sum.golang.org/lookup/github.com/x/y@v1.0.0", nil)
+		h.ServeHTTP(rec, req)
+		resp := rec.Result()
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK || string(body) != "private-record" {
+			t.Errorf("restricted response: status = %d, body = %q", resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "private, max-age=60" {
+			t.Errorf("Cache-Control = %q, want upstream restriction", got)
+		}
+		if got := strings.Join(resp.Header.Values("Vary"), ","); !strings.Contains(got, "*") || !strings.Contains(got, "Disable-Module-Fetch") {
+			t.Errorf("Vary = %q, want upstream * and cache-only variant", got)
+		}
+		cacheFile := filepath.Join(root, "sumdb", "sum.golang.org", "lookup", "github.com/x/y@v1.0.0")
+		if _, err := os.Stat(cacheFile); !os.IsNotExist(err) {
+			t.Errorf("restricted response must not be cached: %v", err)
+		}
+	})
+
+	t.Run("error", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer up.Close()
+		useTestUpstreams(t, "sum.golang.org", up.URL)
+		h := NewHandler(t.TempDir(), false)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://goproxy.io/sumdb/sum.golang.org/lookup/github.com/x/y@v1.0.0", nil)
+		h.ServeHTTP(rec, req)
+		resp := rec.Result()
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Errorf("upstream error status = %d, want 500", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("error Cache-Control = %q, want no-store", got)
+		}
+	})
+
+	t.Run("cacheOnlyVary", func(t *testing.T) {
+		useTestUpstreams(t, "sum.golang.org", "http://127.0.0.1:1")
+		h := NewHandler(t.TempDir(), true)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://goproxy.io/sumdb/sum.golang.org/lookup/github.com/x/y@v1.0.0", nil)
+		req.Header.Set("Disable-Module-Fetch", "true")
+		h.ServeHTTP(rec, req)
+		resp := rec.Result()
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusGone {
+			t.Errorf("cache-only miss status = %d, want 410", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Vary"); !strings.Contains(got, "Disable-Module-Fetch") {
+			t.Errorf("cache-only Vary = %q, want Disable-Module-Fetch", got)
+		}
+	})
+}
+
+func TestHandlerRejectsOversizedBody(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, strings.Repeat("x", (1<<20)+1))
+	}))
+	defer up.Close()
+	root := t.TempDir()
+	useTestUpstreams(t, "sum.golang.org", up.URL)
+	h := NewHandler(root, false)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "https://goproxy.io/sumdb/sum.golang.org/lookup/github.com/x/y@v1.0.0", nil)
+	h.ServeHTTP(rec, req)
+	resp := rec.Result()
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("oversized upstream body: status = %d, want 502", resp.StatusCode)
+	}
+	cacheFile := filepath.Join(root, "sumdb", "sum.golang.org", "lookup", "github.com/x/y@v1.0.0")
+	if _, err := os.Stat(cacheFile); !os.IsNotExist(err) {
+		t.Errorf("oversized response must not be cached: %v", err)
+	}
+}
+
+func TestHandlerPreservesOversizedErrorStatus(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, strings.Repeat("x", (1<<20)+1), http.StatusNotFound)
+	}))
+	defer up.Close()
+	root := t.TempDir()
+	useTestUpstreams(t, "sum.golang.org", up.URL)
+	h := NewHandler(root, false)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "https://goproxy.io/sumdb/sum.golang.org/lookup/github.com/x/y@v1.0.0", nil)
+	h.ServeHTTP(rec, req)
+	resp := rec.Result()
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("oversized upstream error: status = %d, want 404", resp.StatusCode)
+	}
+	cacheFile := filepath.Join(root, "sumdb", "sum.golang.org", "lookup", "github.com/x/y@v1.0.0")
+	if _, err := os.Stat(cacheFile); !os.IsNotExist(err) {
+		t.Errorf("oversized error must not be cached: %v", err)
 	}
 }
